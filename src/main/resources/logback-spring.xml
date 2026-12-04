@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<configuration scan="true" scanPeriod="30 seconds">
+<configuration scan="false">
     <!-- Load Spring Boot defaults -->
     <include resource="org/springframework/boot/logging/logback/defaults.xml"/>
 
@@ -7,8 +7,11 @@
     <springProperty scope="context" name="appName" source="spring.application.name" defaultValue="tr-budget-service"/>
     <springProperty scope="context" name="logPath" source="LOG_PATH" defaultValue="/opt/logs"/>
     <springProperty scope="context" name="PID" source="PID" defaultValue="unknown"/>
+    <springProperty scope="context" name="VN_TR_LEVEL" source="logging.level.vn.tr" defaultValue="INFO"/>
+    <springProperty scope="context" name="HIBERNATE_SQL_LEVEL" source="logging.level.org.hibernate.SQL" defaultValue="WARN"/>
+    <springProperty scope="context" name="KAFKA_CLIENT_LOG_LEVEL" source="KAFKA_CLIENT_LOG_LEVEL" defaultValue="WARN"/>
 
-    <!-- Optional tunables (can be externalized via application.yml or env vars) -->
+    <!-- Optional tunables (externalized via application.yml or env vars) -->
     <springProperty scope="context" name="MAX_FILE_SIZE" source="logging.logback.rollingpolicy.max-file-size" defaultValue="50MB"/>
     <springProperty scope="context" name="MAX_HISTORY" source="logging.logback.rollingpolicy.max-history" defaultValue="60"/>
     <springProperty scope="context" name="TOTAL_SIZE_CAP" source="logging.logback.rollingpolicy.total-size-cap" defaultValue="10GB"/>
@@ -21,21 +24,26 @@
     <!-- Graceful shutdown -->
     <shutdownHook class="ch.qos.logback.core.hook.DefaultShutdownHook"/>
 
-    <!-- Patterns -->
-    <!-- Console: ANSI Colors, TraceID, short exception -->
-    <springProperty scope="context" name="CONSOLE_LOG_PATTERN" source="logging.pattern.console"
-                    defaultValue="%d{yyyy-MM-dd HH:mm:ss.SSS} %highlight(%-5level) %magenta([%thread]) %cyan(%logger{36}) %yellow(%X{traceId:-} %X{spanId:-}) - %msg%n%ex{short}"/>
-    <!-- File: No Colors, TraceID, full exception -->
-    <springProperty scope="context" name="FILE_LOG_PATTERN" source="logging.pattern.file"
-                    defaultValue="%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{36} %X{traceId:-} %X{spanId:-} - %msg%n%ex{full}"/>
+    <!-- Patterns (distinct TR_* names avoid Spring Boot defaults.xml shadowing; includes traceId, spanId, appCode) -->
+    <springProperty scope="context" name="TR_CONSOLE_LOG_PATTERN" source="logging.pattern.console"
+                    defaultValue="%d{yyyy-MM-dd HH:mm:ss.SSS} %highlight(%-5level) %magenta([%thread]) %cyan(%logger{36}) %yellow(%X{traceId:-} %X{spanId:-} app=%X{appCode:-}) - %msg%n%ex{short}"/>
+    <springProperty scope="context" name="TR_FILE_LOG_PATTERN" source="logging.pattern.file"
+                    defaultValue="%d{yyyy-MM-dd HH:mm:ss.SSS} %-5level [%thread] %logger{36} %X{traceId:-} %X{spanId:-} app=%X{appCode:-} - %msg%n%ex{full}"/>
 
-    <!-- 1. Console Appender (Only for local/dev/docker/test) -->
+    <!-- 1. Console Appender (Wrapped in non-blocking AsyncAppender to avoid System.out lock contention) -->
     <springProfile name="local,dev,default,docker,test">
         <appender name="CONSOLE" class="ch.qos.logback.core.ConsoleAppender">
             <encoder>
-                <pattern>${CONSOLE_LOG_PATTERN}</pattern>
+                <pattern>${TR_CONSOLE_LOG_PATTERN}</pattern>
                 <charset>UTF-8</charset>
             </encoder>
+        </appender>
+        <appender name="ASYNC_CONSOLE" class="ch.qos.logback.classic.AsyncAppender">
+            <discardingThreshold>0</discardingThreshold>
+            <queueSize>8192</queueSize>
+            <includeCallerData>false</includeCallerData>
+            <neverBlock>true</neverBlock>
+            <appender-ref ref="CONSOLE"/>
         </appender>
     </springProfile>
 
@@ -49,10 +57,9 @@
             <totalSizeCap>${TOTAL_SIZE_CAP}</totalSizeCap>
         </rollingPolicy>
         <encoder>
-            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <pattern>${TR_FILE_LOG_PATTERN}</pattern>
             <charset>UTF-8</charset>
         </encoder>
-        <!-- Accept INFO..WARN only, so ERRORs go only to FILE_ERROR -->
         <filter class="ch.qos.logback.classic.filter.LevelFilter">
             <level>ERROR</level>
             <onMatch>DENY</onMatch>
@@ -73,7 +80,7 @@
             <totalSizeCap>${TOTAL_SIZE_CAP}</totalSizeCap>
         </rollingPolicy>
         <encoder>
-            <pattern>${FILE_LOG_PATTERN}</pattern>
+            <pattern>${TR_FILE_LOG_PATTERN}</pattern>
             <charset>UTF-8</charset>
         </encoder>
         <filter class="ch.qos.logback.classic.filter.LevelFilter">
@@ -83,10 +90,10 @@
         </filter>
     </appender>
 
-    <!-- 4. Async Appenders (neverBlock=true chống nghẽn Virtual Threads khi I/O chậm) -->
+    <!-- 4. High-Throughput Non-Blocking Async Appenders -->
     <appender name="ASYNC_INFO" class="ch.qos.logback.classic.AsyncAppender">
         <discardingThreshold>0</discardingThreshold>
-        <queueSize>1024</queueSize>
+        <queueSize>8192</queueSize>
         <includeCallerData>false</includeCallerData>
         <neverBlock>true</neverBlock>
         <appender-ref ref="FILE_INFO"/>
@@ -94,34 +101,27 @@
 
     <appender name="ASYNC_ERROR" class="ch.qos.logback.classic.AsyncAppender">
         <discardingThreshold>0</discardingThreshold>
-        <queueSize>512</queueSize>
+        <queueSize>1024</queueSize>
         <includeCallerData>false</includeCallerData>
         <neverBlock>true</neverBlock>
         <appender-ref ref="FILE_ERROR"/>
     </appender>
 
-    <!-- 5. Package-specific Loggers -->
+    <!-- 5. Package-specific Loggers (property-driven, INFO/WARN default for zero hot-path overhead) -->
     <logger name="org.springframework.boot" level="WARN"/>
     <logger name="org.springframework.web" level="WARN"/>
     <logger name="org.springframework.data" level="WARN"/>
     <logger name="org.hibernate" level="WARN"/>
-
-    <!-- Keep SQL & app DEBUG logs visible only in local/dev/docker -->
-    <springProfile name="local,dev,docker">
-        <logger name="org.hibernate.SQL" level="DEBUG"/>
-        <logger name="org.hibernate.type.descriptor.sql.BasicBinder" level="TRACE"/>
-        <logger name="vn.tr" level="DEBUG"/>
-    </springProfile>
-
-    <!-- Production / staging: INFO để tránh tràn đĩa và lộ payload nhạy cảm -->
-    <springProfile name="!local &amp; !dev &amp; !docker">
-        <logger name="vn.tr" level="INFO"/>
-    </springProfile>
+    <logger name="org.hibernate.SQL" level="${HIBERNATE_SQL_LEVEL}"/>
+    <logger name="org.hibernate.orm.jdbc.bind" level="WARN"/>
+    <logger name="org.javers.core.Javers" level="WARN"/>
+    <logger name="org.apache.kafka.clients.NetworkClient" level="${KAFKA_CLIENT_LOG_LEVEL}"/>
+    <logger name="vn.tr" level="${VN_TR_LEVEL}"/>
 
     <!-- 6. Root Logger Configurations per Profile -->
     <springProfile name="local,dev,default,docker,test">
         <root level="INFO">
-            <appender-ref ref="CONSOLE"/>
+            <appender-ref ref="ASYNC_CONSOLE"/>
             <appender-ref ref="ASYNC_INFO"/>
             <appender-ref ref="ASYNC_ERROR"/>
         </root>
@@ -133,5 +133,4 @@
             <appender-ref ref="ASYNC_ERROR"/>
         </root>
     </springProfile>
-
 </configuration>

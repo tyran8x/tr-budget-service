@@ -1,6 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
 <settings xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
           xmlns="http://maven.apache.org/SETTINGS/1.2.0"
           xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 http://maven.apache.org/xsd/settings-1.2.0.xsd">
+
+    <!--
+        HARDENED MAVEN SETTINGS:
+        - Zero plaintext credentials: supply NEXUS_USERNAME, NEXUS_PASSWORD, CENTRAL_USERNAME,
+          and CENTRAL_PASSWORD via Jenkins withCredentials or local shell environment.
+        - Block all external plaintext HTTP repositories except internal TR Nexus (49.156.54.118).
+        - Override internal Nexus endpoint via -Dnexus.origin=https://<nexus-host> when needed.
+    -->
 
     <servers>
         <server>
@@ -45,27 +54,34 @@
     <profiles>
         <profile>
             <id>tr-standard</id>
+            <properties>
+                <nexus.origin>http://49.156.54.118</nexus.origin>
+                <nexus.repo.url>${nexus.origin}/nexus/repository/tr-public/</nexus.repo.url>
+            </properties>
             <repositories>
-                <!-- 1. Ưu tiên Nexus nội bộ chứa tr-common và proxy Maven Central (HTTPS) -->
+                <!-- 1. Ưu tiên Nexus nội bộ chứa tr-common và proxy Maven Central -->
                 <repository>
                     <id>nexus-repo</id>
                     <name>TR Nexus Repository</name>
-                    <url>http://49.156.54.118/nexus/repository/tr-public/</url>
+                    <url>${nexus.repo.url}</url>
                     <releases>
                         <enabled>true</enabled>
+                        <checksumPolicy>warn</checksumPolicy>
                     </releases>
                     <snapshots>
                         <enabled>true</enabled>
                         <updatePolicy>always</updatePolicy>
+                        <checksumPolicy>warn</checksumPolicy>
                     </snapshots>
                 </repository>
-                <!-- 2. Maven Central dự phòng -->
+                <!-- 2. Maven Central dự phòng (HTTPS) -->
                 <repository>
                     <id>central</id>
                     <name>Maven Central</name>
                     <url>https://repo.maven.apache.org/maven2</url>
                     <releases>
                         <enabled>true</enabled>
+                        <checksumPolicy>fail</checksumPolicy>
                     </releases>
                     <snapshots>
                         <enabled>false</enabled>
@@ -101,17 +117,26 @@
                 <pluginRepository>
                     <id>nexus-repo</id>
                     <name>TR Nexus Plugin Repository</name>
-                    <url>http://49.156.54.118/nexus/repository/tr-public/</url>
+                    <url>${nexus.repo.url}</url>
                     <releases>
                         <enabled>true</enabled>
+                        <checksumPolicy>warn</checksumPolicy>
                     </releases>
                     <snapshots>
                         <enabled>true</enabled>
+                        <checksumPolicy>warn</checksumPolicy>
                     </snapshots>
                 </pluginRepository>
                 <pluginRepository>
                     <id>central</id>
                     <url>https://repo.maven.apache.org/maven2</url>
+                    <releases>
+                        <enabled>true</enabled>
+                        <checksumPolicy>fail</checksumPolicy>
+                    </releases>
+                    <snapshots>
+                        <enabled>false</enabled>
+                    </snapshots>
                 </pluginRepository>
             </pluginRepositories>
         </profile>

@@ -30,12 +30,13 @@ spring:
       - vn.tr.common.redis.config.CacheConfig
       - vn.tr.common.ratelimiter.config.RateLimiterConfig
       - vn.tr.common.kafka.config.KafkaConfig
+      - vn.tr.common.kafka.config.KafkaOutboxAutoConfiguration
       - vn.tr.common.jpa.config.PostgresExtensionInitializer
   datasource:
-    url: jdbc:h2:mem:tr_budget;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1
-    username: sa
-    password: ""
-    driver-class-name: org.h2.Driver
+    url: ${DB_URL:jdbc:postgresql://localhost:5432/tr_budget}
+    username: ${DB_USERNAME:postgres}
+    password: ${DB_PASSWORD:}
+    driver-class-name: org.postgresql.Driver
   jpa:
     open-in-view: false
     hibernate:

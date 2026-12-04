@@ -41,7 +41,7 @@ pipeline {
                description: '🌍 Chọn môi trường để triển khai')
         booleanParam(name: 'USE_DOCKER',    defaultValue: false, description: '🐋 Triển khai bằng Docker (Non-root Dockerfile)')
         booleanParam(name: 'PUSH_TO_NEXUS', defaultValue: false, description: '🚀 Đẩy artifact lên Nexus')
-        booleanParam(name: 'SKIP_TESTS',    defaultValue: false, description: '🧪 Bỏ qua kiểm thử (Mặc định FALSE — bắt buộc chạy Unit/Security/Flyway Tests)')
+        booleanParam(name: 'SKIP_TESTS',    defaultValue: false, description: '🧪 Bỏ qua kiểm thử (Mặc định FALSE — bắt buộc chạy Unit/Security/Integration Tests)')
     }
 
     stages {
@@ -62,7 +62,7 @@ pipeline {
                         ).trim() ?: 'unknown'
                     }
 
-                    def envLower  = (params.DEPLOY_ENV ?: 'dev').toLowerCase()
+                    def envLower  = (params.DEPLOY_ENV ?: 'dev').toLowerCase().replaceAll('[^a-z0-9_-]', '')
                     def remoteDir = "${env.REMOTE_BASE_PATH}/${env.SERVICE_NAME}-${envLower}"
 
                     def commitAuthor = 'N/A'
@@ -109,28 +109,38 @@ pipeline {
         stage('🔐 Gate G1: Secret & Security Hygiene') {
             steps {
                 script {
-                    sh '''
-                        set -eu
-                        echo "🔍 Checking repository for hardcoded secrets & insecure build flags..."
-                        if command -v gitleaks >/dev/null 2>&1; then
-                            gitleaks detect --source . --no-git --redact
-                        fi
-                        if grep -rnE '([0-9]{8,10}:AA[0-9A-Za-z_-]{30,}|ssl[.]insecure=true|[J]PA_DDL_AUTO:-update|[D]nictPro@123|[3]vHJBiq1727)' \
-                            Jenkinsfile settings.xml Dockerfile tr-budget-service.sh src/main/resources 2>/dev/null; then
-                            echo "❌ Security Gate G1 failed: secret or insecure runtime flag detected!"
-                            exit 1
-                        fi
-                        if ! grep -q "USER appuser" Dockerfile; then
-                            echo "❌ Security Gate G1 failed: Dockerfile must enforce non-root USER appuser!"
-                            exit 1
-                        fi
-                        echo "✅ Gate G1 passed."
-                    '''
+                    try {
+                        sh '''
+                            set -eu
+                            echo "🔍 Checking repository for hardcoded secrets & insecure build flags..."
+                            if command -v gitleaks >/dev/null 2>&1; then
+                                gitleaks detect --source . --no-git --redact
+                            fi
+                            if grep -rnE '([0-9]{8,10}:AA[0-9A-Za-z_-]{30,}|ssl[.]insecure=true|[J]PA_DDL_AUTO:-update|[D]nictPro@123|[3]vHJBiq1727|[I]ctDng2026)' \
+                                Jenkinsfile settings.xml Dockerfile tr-budget-service.sh src/main/resources 2>/dev/null; then
+                                echo "❌ Security Gate G1 failed: secret or insecure runtime flag detected!"
+                                exit 1
+                            fi
+                            if ! grep -q "USER appuser" Dockerfile; then
+                                echo "❌ Security Gate G1 failed: Dockerfile must enforce non-root USER appuser!"
+                                exit 1
+                            fi
+                            if ! grep -q "exec java" Dockerfile; then
+                                echo "❌ Security Gate G1 failed: Dockerfile ENTRYPOINT must use exec java for graceful SIGTERM!"
+                                exit 1
+                            fi
+                            echo "✅ Gate G1 passed."
+                        '''
+                    } catch (Exception e) {
+                        def reason = "Lỗi Gate G1 (Secret & Security Hygiene): ${e.message}"
+                        currentBuild.description = "❌ ${reason}"
+                        error(reason)
+                    }
                 }
             }
         }
 
-        stage('🧪 Gate G2: Unit, Security & Flyway Tests') {
+        stage('🧪 Gate G2: Unit, Security & Integration Tests') {
             when {
                 expression {
                     return !((params.SKIP_TESTS != null) && params.SKIP_TESTS.toString().toBoolean())
@@ -139,14 +149,22 @@ pipeline {
             steps {
                 script {
                     try {
-                        withEnv(["JAVA_HOME=${GLOBAL_JAVA_HOME}", "MAVEN_OPTS_RUN=${env.MAVEN_COMMON_OPTS}"]) {
-                            sh '''
-                                set -eu
-                                mvn ${MAVEN_OPTS_RUN} test
-                            '''
+                        withCredentials([
+                            usernamePassword(
+                                credentialsId: env.NEXUS_CRED_ID,
+                                usernameVariable: 'NEXUS_USERNAME',
+                                passwordVariable: 'NEXUS_PASSWORD'
+                            )
+                        ]) {
+                            withEnv(["JAVA_HOME=${GLOBAL_JAVA_HOME}", "MAVEN_OPTS_RUN=${env.MAVEN_COMMON_OPTS}"]) {
+                                sh '''
+                                    set -eu
+                                    mvn ${MAVEN_OPTS_RUN} test
+                                '''
+                            }
                         }
                     } catch (Exception e) {
-                        def reason = "Lỗi Gate G2 (Unit/Security/Flyway Tests): ${e.message}"
+                        def reason = "Lỗi Gate G2 (Unit/Security/Integration Tests): ${e.message}"
                         currentBuild.description = "❌ ${reason}"
                         error(reason)
                     } finally {
@@ -161,16 +179,24 @@ pipeline {
                 script {
                     try {
                         echo "Building ${env.SERVICE_NAME} v${GLOBAL_APP_VERSION}..."
-                        withEnv([
-                            "JAVA_HOME=${GLOBAL_JAVA_HOME}",
-                            "MAVEN_OPTS_RUN=${env.MAVEN_COMMON_OPTS}",
-                            "SVC_NAME=${env.SERVICE_NAME}"
+                        withCredentials([
+                            usernamePassword(
+                                credentialsId: env.NEXUS_CRED_ID,
+                                usernameVariable: 'NEXUS_USERNAME',
+                                passwordVariable: 'NEXUS_PASSWORD'
+                            )
                         ]) {
-                            sh '''
-                                set -eu
-                                mvn ${MAVEN_OPTS_RUN} package -DskipTests=true
-                                cp "target/${SVC_NAME}.jar" ./
-                            '''
+                            withEnv([
+                                "JAVA_HOME=${GLOBAL_JAVA_HOME}",
+                                "MAVEN_OPTS_RUN=${env.MAVEN_COMMON_OPTS}",
+                                "SVC_NAME=${env.SERVICE_NAME}"
+                            ]) {
+                                sh '''
+                                    set -eu
+                                    mvn ${MAVEN_OPTS_RUN} package -DskipTests=true
+                                    cp "target/${SVC_NAME}.jar" ./
+                                '''
+                            }
                         }
                     } catch (Exception e) {
                         def reason = "Lỗi Build Maven: ${e.message}"
@@ -218,7 +244,7 @@ pipeline {
                         def svcPort       = env.SERVICE_PORT
                         def composeSvc    = env.COMPOSE_SERVICE_NAME
                         def containerName = env.CONTAINER_NAME
-                        def envLower      = GLOBAL_ENV_LOWER ?: (params.DEPLOY_ENV ?: 'dev').toLowerCase()
+                        def envLower      = GLOBAL_ENV_LOWER ?: (params.DEPLOY_ENV ?: 'dev').toLowerCase().replaceAll('[^a-z0-9_-]', '')
                         def remoteDir     = GLOBAL_REMOTE_DIR ?: "${env.REMOTE_BASE_PATH}/${svcName}-${envLower}"
                         def appVer        = GLOBAL_APP_VERSION ?: 'unknown'
 
@@ -242,25 +268,24 @@ pipeline {
                                 exit 1
                             fi
                             docker ps -q --filter "publish=${svcPort}" | xargs -r docker stop || true
-                            if [ -d "/opt/docker" ]; then
-                                cd "/opt/docker" && IMAGE_TAG="${envLower}" docker compose up -d --no-deps ${composeSvc}
+                            if [ -d "/opt/docker" ] && docker compose -f /opt/docker/docker-compose.yml config --services 2>/dev/null | grep -qx "${composeSvc}"; then
+                                cd "/opt/docker" && IMAGE_TAG="${envLower}" docker compose up -d --no-deps "${composeSvc}"
                             else
-                                docker stop "${containerName}" "dev-${containerName}" || true
-                                docker rm "${containerName}" "dev-${containerName}" || true
-                                docker run -d --name "${envLower}-${containerName}" -p ${svcPort}:${svcPort} \
+                                docker stop "${containerName}" "${envLower}-${containerName}" "dev-${containerName}" 2>/dev/null || true
+                                docker rm "${containerName}" "${envLower}-${containerName}" "dev-${containerName}" 2>/dev/null || true
+                                docker run -d --name "${envLower}-${containerName}" --security-opt no-new-privileges:true -p ${svcPort}:${svcPort} \
                                     -e SPRING_PROFILES_ACTIVE="docker,${envLower}" \
                                     -e JPA_DDL_AUTO="validate" \
-                                    -e FLYWAY_ENABLED="true" \
                                     "\${IMAGE_NAME}:${envLower}"
                             fi
                             SUCCESS=0
                             for i in \$(seq 1 30); do
-                                curl -sf http://localhost:${svcPort}/actuator/health | grep "UP" > /dev/null && SUCCESS=1 && break
+                                curl -fsS http://localhost:${svcPort}/actuator/health | grep -q "UP" && SUCCESS=1 && break
                                 echo -n "." && sleep 2
                             done
                             if [ \$SUCCESS -eq 0 ]; then
                                 echo "❌ Health Check Timeout on port ${svcPort}"
-                                docker logs --tail 60 "${envLower}-${containerName}" 2>&1 || true
+                                docker logs --tail 60 "${envLower}-${containerName}" 2>&1 || docker logs --tail 60 "${composeSvc}" 2>&1 || true
                                 exit 1
                             fi
                             docker image prune -f
@@ -369,7 +394,7 @@ def sendNotification(String status, String version, String envName, String autho
                 sh '''
                     set +x
                     if [ -n "${TG_TOKEN:-}" ] && [ -n "${TG_CHAT_ID:-}" ]; then
-                        curl -sS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
+                        curl -fsS -X POST "https://api.telegram.org/bot${TG_TOKEN}/sendMessage" \
                             -d "chat_id=${TG_CHAT_ID}" \
                             --data-urlencode "text=${TG_MSG}" > /dev/null
                     fi

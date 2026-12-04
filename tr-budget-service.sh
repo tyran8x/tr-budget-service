@@ -11,16 +11,17 @@ APP_NAME="${APP_NAME_ENV:-tr-budget-service}"
 CLI_SPRING_PROFILE="$SPRING_PROFILES_ACTIVE"
 SPRING_PROFILE="${SPRING_PROFILES_ACTIVE:-dev}"
 SERVER_PORT="${SERVER_PORT_ENV:-8503}"
-JAVA_OPTS="${JAVA_OPTS_ENV:--Xms512m -Xmx1536m -XX:+UseG1GC -XX:MaxGCPauseMillis=200 -XX:+ExitOnOutOfMemoryError}"
+JAVA_OPTS="${JAVA_OPTS_ENV:--Xms512m -Xmx1536m -XX:+UseG1GC -XX:MaxGCPauseMillis=100 -XX:+ExitOnOutOfMemoryError}"
 
 LOG_BASE_PATH="/opt/logs"
-HEALTH_TIMEOUT=150
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT_ENV:-150}"
 STOP_TIMEOUT=30
 
 # =================================================================
 # 2. SYSTEM PATHS
 # =================================================================
 APP_HOME=$(cd "$(dirname "$0")" || exit 1; pwd)
+# Tự động nạp biến môi trường từ .env nếu có (Ưu tiên: local service .env -> /opt/spring-app/.env)
 if [ -f "/opt/spring-app/.env" ]; then
     set -a
     . "/opt/spring-app/.env"
@@ -32,8 +33,10 @@ if [ -f "$APP_HOME/.env" ]; then
     set +a
 fi
 
+# Ưu tiên biến truyền từ CLI/Jenkins, tiếp theo là .env, cuối cùng mặc định dev
 SPRING_PROFILE="${CLI_SPRING_PROFILE:-${SPRING_PROFILES_ACTIVE:-dev}}"
 export SPRING_PROFILES_ACTIVE="$SPRING_PROFILE"
+# Để application.yml tự xử lý spring.config.import qua SPRING_CLOUD_CONFIG_URI (đảm bảo thứ tự ưu tiên profile)
 unset SPRING_CONFIG_IMPORT
 
 JAR_FILE="$APP_HOME/$APP_NAME.jar"
@@ -41,7 +44,8 @@ PID_FILE="$APP_HOME/$APP_NAME-$SPRING_PROFILE-$SERVER_PORT.pid"
 LOG_DIR="$LOG_BASE_PATH/$APP_NAME"
 CONSOLE_LOG="$LOG_DIR/console.log"
 MAIN_LOG="$LOG_DIR/sys-info.log"
-HEALTH_URL="http://localhost:$SERVER_PORT/actuator/health"
+HEALTH_PORT="${MANAGEMENT_SERVER_PORT:-$SERVER_PORT}"
+HEALTH_URL="http://localhost:$HEALTH_PORT/actuator/health"
 
 # =================================================================
 # 3. HELPERS
@@ -87,8 +91,10 @@ init_dirs() {
 
 dump_startup_diagnostics() {
     local REASON="$1"
+    local CURRENT_PID="$2"
     local ERROR_SUMMARY_FILE="$LOG_DIR/last-startup-error.txt"
     local ERROR_LOG="$LOG_DIR/sys-error.log"
+    local ERR_PATTERN="ERROR|FATAL|Exception|Caused by:|APPLICATION FAILED TO START|Failed to bind|BeanCreation|WebServerException|Port .* was already in use|password authentication failed|database .* does not exist|OutOfMemory|Killed|Error:"
 
     echo ""
     log_error "=============================================================="
@@ -97,16 +103,19 @@ dump_startup_diagnostics() {
 
     : > "$ERROR_SUMMARY_FILE" 2>/dev/null || true
     if [ -f "$CONSOLE_LOG" ]; then
-        grep -E "ERROR|FATAL|Exception|Caused by:|WebServerException|Port .* was already in use|password authentication failed|database .* does not exist" "$CONSOLE_LOG" 2>/dev/null | awk '!seen[$0]++' | tail -n 20 > "$ERROR_SUMMARY_FILE" 2>/dev/null || true
+        grep -iE "$ERR_PATTERN" "$CONSOLE_LOG" 2>/dev/null | grep -v "DiscoveryClient.*was unable to send heartbeat" | awk '!seen[$0]++' | tail -n 20 > "$ERROR_SUMMARY_FILE" 2>/dev/null || true
     fi
-    if [ ! -s "$ERROR_SUMMARY_FILE" ] && [ -f "$ERROR_LOG" ]; then
-        tail -n 200 "$ERROR_LOG" 2>/dev/null | grep -E "ERROR|FATAL|Exception|Caused by:|WebServerException|Port .* was already in use|password authentication failed|database .* does not exist" 2>/dev/null | awk '!seen[$0]++' | tail -n 20 > "$ERROR_SUMMARY_FILE" 2>/dev/null || true
+    if [ ! -s "$ERROR_SUMMARY_FILE" ] && [ -n "$CURRENT_PID" ] && [ -f "$ERROR_LOG" ]; then
+        tail -n 200 "$ERROR_LOG" 2>/dev/null | grep -F " $CURRENT_PID --- " | grep -iE "$ERR_PATTERN" 2>/dev/null | grep -v "DiscoveryClient.*was unable to send heartbeat" | awk '!seen[$0]++' | tail -n 20 > "$ERROR_SUMMARY_FILE" 2>/dev/null || true
     fi
-    if [ ! -s "$ERROR_SUMMARY_FILE" ] && [ -f "$MAIN_LOG" ]; then
-        tail -n 200 "$MAIN_LOG" 2>/dev/null | grep -E "ERROR|FATAL|Exception|Caused by:|WebServerException|Port .* was already in use|password authentication failed|database .* does not exist" 2>/dev/null | awk '!seen[$0]++' | tail -n 20 > "$ERROR_SUMMARY_FILE" 2>/dev/null || true
+    if [ ! -s "$ERROR_SUMMARY_FILE" ] && [ -n "$CURRENT_PID" ] && [ -f "$MAIN_LOG" ]; then
+        tail -n 200 "$MAIN_LOG" 2>/dev/null | grep -F " $CURRENT_PID --- " | grep -iE "$ERR_PATTERN" 2>/dev/null | grep -v "DiscoveryClient.*was unable to send heartbeat" | awk '!seen[$0]++' | tail -n 20 > "$ERROR_SUMMARY_FILE" 2>/dev/null || true
     fi
     if [ ! -s "$ERROR_SUMMARY_FILE" ] && [ -f "$CONSOLE_LOG" ]; then
-        tail -n 20 "$CONSOLE_LOG" > "$ERROR_SUMMARY_FILE" 2>/dev/null || true
+        {
+            echo "[Startup Diagnostic] $REASON (PID: ${CURRENT_PID:-N/A})"
+            tail -n 20 "$CONSOLE_LOG" 2>/dev/null
+        } > "$ERROR_SUMMARY_FILE" 2>/dev/null || true
     fi
 
     echo ""
@@ -143,6 +152,7 @@ start_app() {
         return 0
     fi
 
+    # Nạp biến môi trường từ .env nếu tồn tại
     if [ -f "/opt/spring-app/.env" ]; then
         log_info "Environment loaded from: /opt/spring-app/.env"
         set -a
@@ -160,6 +170,9 @@ start_app() {
     export SPRING_PROFILES_ACTIVE="$SPRING_PROFILE"
     export JPA_DDL_AUTO="${JPA_DDL_AUTO:-validate}"
     unset SPRING_CONFIG_IMPORT
+    PID_FILE="$APP_HOME/$APP_NAME-$SPRING_PROFILE-$SERVER_PORT.pid"
+    HEALTH_PORT="${MANAGEMENT_SERVER_PORT:-$SERVER_PORT}"
+    HEALTH_URL="http://localhost:$HEALTH_PORT/actuator/health"
 
     check_java
     init_dirs
@@ -182,11 +195,19 @@ start_app() {
     local JVM_ARGS="$JAVA_OPTS \
         -XX:+UseContainerSupport \
         -XX:-UseBASE64Intrinsics \
+        -Dfile.encoding=UTF-8 \
+        -Dsun.stdout.encoding=UTF-8 \
+        -Dsun.stderr.encoding=UTF-8 \
+        -Dstdout.encoding=UTF-8 \
+        -Dstderr.encoding=UTF-8 \
         -DLOG_PATH=$LOG_BASE_PATH \
         -Dspring.application.name=$APP_NAME \
         -Dspring.profiles.active=$SPRING_PROFILE \
+        -DJPA_DDL_AUTO=$JPA_DDL_AUTO \
+        -Dspring.jpa.hibernate.ddl-auto=$JPA_DDL_AUTO \
         -Dserver.port=$SERVER_PORT"
 
+    # Truncate console.log khi restart để dễ debug lỗi JVM mới nhất
     cd "$APP_HOME" || exit 1
     nohup "$JAVACMD" $JVM_ARGS -jar "$JAR_FILE" > "$CONSOLE_LOG" 2>&1 < /dev/null &
 
@@ -202,7 +223,7 @@ start_app() {
             echo ""
             log_error "Process $PID died unexpectedly! Check: $CONSOLE_LOG"
             rm -f "$PID_FILE"
-            dump_startup_diagnostics "Process $PID died unexpectedly"
+            dump_startup_diagnostics "Process $PID died unexpectedly" "$PID"
             exit 1
         fi
 
@@ -222,7 +243,7 @@ start_app() {
     echo ""
     log_error "⏱️  Health check timed out after ${HEALTH_TIMEOUT}s."
     log_error "   Service failed to become UP in time. Check: $CONSOLE_LOG"
-    dump_startup_diagnostics "Health check timed out after ${HEALTH_TIMEOUT}s"
+    dump_startup_diagnostics "Health check timed out after ${HEALTH_TIMEOUT}s" "$PID"
     exit 1
 }
 
@@ -254,9 +275,9 @@ stop_app() {
         log_warn "$APP_NAME is not running (no active PID file: $PID_FILE)."
     fi
 
-    # Chỉ dọn tiến trình mồ côi khớp đúng JAR path và cổng của instance hiện tại
+    # Chỉ dọn tiến trình mồ côi khớp đúng cổng hoặc đường dẫn JAR của instance hiện tại (tránh giết nhầm môi trường khác)
     local ORPHAN_PIDS
-    ORPHAN_PIDS=$(pgrep -f "Dserver\.port=$SERVER_PORT.*$JAR_FILE" 2>/dev/null || true)
+    ORPHAN_PIDS=$(pgrep -f "Dserver\.port=$SERVER_PORT.*$JAR_FILE" 2>/dev/null || pgrep -f "$JAR_FILE" 2>/dev/null || true)
     if [ -n "$ORPHAN_PIDS" ]; then
         log_warn "Found orphan $APP_NAME process(es) on port $SERVER_PORT: $ORPHAN_PIDS. Stopping..."
         kill -15 $ORPHAN_PIDS 2>/dev/null || true
@@ -265,6 +286,7 @@ stop_app() {
     fi
 }
 
+# Lệnh deploy – dùng cho Jenkins: stop → chờ giải phóng port → start
 deploy_app() {
     log_info "🚚 Deploy triggered for $APP_NAME..."
     stop_app
